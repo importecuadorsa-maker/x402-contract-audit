@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.importecuadorsa-maker/x402-contract-audit",
+  "description": "Base Mainnet Blockscout + Sourcify contract verification, EIP-1967 proxy & ABI oracle (MCP + x402).",
+  "repository": {
+    "url": "https://github.com/importecuadorsa-maker/x402-contract-audit",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "websiteUrl": "https://x402-contract-audit.xiaolin-tools.workers.dev",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://x402-contract-audit.xiaolin-tools.workers.dev/mcp"
+    }
+  ]
+}
