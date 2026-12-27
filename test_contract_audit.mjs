@@ -225,7 +225,58 @@ async function runTests() {
   assert.ok(srvJson.description.length <= 100);
   assert.equal(srvJson.version, VERSION);
 
-  console.log("ALL 8 x402-contract-audit TESTS PASSED");
+  // 9. When Blockscout returns 403, Sourcify v2 seamlessly provides ABI, contract_name, compiler & deployer metadata
+  const sfOnlyFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://facilitator.payai.network/verify")) return new Response(JSON.stringify({ isValid: true }), { status: 200 });
+    if (u.startsWith("https://facilitator.payai.network/settle")) return new Response(JSON.stringify({ success: true, transaction: "0xsfonly" }), { status: 200 });
+    if (u.includes("publicnode.com")) {
+      const rpcReq = JSON.parse(init.body || "{}");
+      if (rpcReq.method === "eth_getCode") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x6080" }), { status: 200 });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0000000000000000000000000000000000000000000000000000000000000000" }), { status: 200 });
+    }
+    if (u.includes("base.blockscout.com")) return new Response("Forbidden", { status: 403 });
+    if (u.includes(`sourcify.dev/server/v2/contract/8453/${proxyAddr}`)) {
+      return new Response(
+        JSON.stringify({
+          match: "exact_match",
+          compilation: { name: "FiatTokenProxy", compilerVersion: "0.6.12+commit.27d51765", compilerSettings: { optimizer: { enabled: true } } },
+          deployment: { deployer: "0x6aAFF8af0ae8017725312C388bA3745dfE91185B", transactionHash: "0x8aa2" },
+          proxyResolution: { isProxy: true, proxyType: "ZeppelinOSProxy", implementations: [{ address: implAddr, name: "FiatTokenV2_2" }] },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes(`sourcify.dev/server/v2/contract/8453/${implAddr}`)) {
+      return new Response(
+        JSON.stringify({
+          match: "exact_match",
+          compilation: { name: "FiatTokenV2_2", compilerVersion: "0.6.12+commit.27d51765" },
+          abi: [
+            { type: "function", name: "balanceOf", stateMutability: "view", inputs: [{ type: "address" }] },
+            { type: "function", name: "blacklist", stateMutability: "nonpayable", inputs: [{ type: "address" }] },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("{}", { status: 404 });
+  };
+  const rSfAbi = await handleRequest(
+    new Request(`https://contract.example/v1/contract/abi-surface?address=${proxyAddr}`, {
+      headers: { "PAYMENT-SIGNATURE": b64Json({ sig: "mock" }) },
+    }),
+    {},
+    sfOnlyFetch
+  );
+  assert.equal(rSfAbi.status, 200);
+  const sfAbiJson = await rSfAbi.json();
+  assert.equal(sfAbiJson.result.abi_available, true);
+  assert.equal(sfAbiJson.result.abi_source_provider, "sourcify_v2");
+  assert.equal(sfAbiJson.result.contract_name, "FiatTokenV2_2");
+  assert.equal(sfAbiJson.result.privileged_functions.length, 1);
+
+  console.log("ALL 9 x402-contract-audit TESTS PASSED");
 }
 
 runTests().catch((err) => {
