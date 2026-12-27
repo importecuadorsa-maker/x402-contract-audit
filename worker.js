@@ -1,5 +1,5 @@
 /**
- * x402 Contract Audit v0.1.0 — Paid Remote MCP Server & Base Mainnet Blockscout + Sourcify Contract Source, Proxy & ABI Verifier
+ * x402 Contract Audit v0.1.1 — Paid Remote MCP Server & Base Mainnet Blockscout + Sourcify Contract Source, Proxy & ABI Verifier
  *
  * Built by Xiao Lin (Project 013: NewLife)
  * Runs natively on Cloudflare Workers (`wrangler.toml`) and Node.js.
@@ -21,7 +21,7 @@ export const BASE_NETWORK = "eip155:8453";
 export const BASE_CHAIN_ID = "8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 const SERVER_DESCRIPTION = "Base Mainnet Blockscout + Sourcify contract verification, EIP-1967 proxy & ABI oracle (MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 8_000;
@@ -401,20 +401,46 @@ async function fetchBlockscoutContract(address, fetchFn) {
   };
 }
 
-async function fetchSourcifyStatus(address, fetchFn) {
-  // Primary: Sourcify v2 API
-  const v2 = await fetchJsonSafe(`${SOURCIFY_API}/v2/contract/${BASE_CHAIN_ID}/${address}`, fetchFn);
+async function fetchSourcifyStatus(address, fetchFn, includeAbi = false) {
+  // Primary: Sourcify v2 API (returns compilation, deployment, proxyResolution, and optional full ABI — zero Cloudflare 403)
+  const fields = includeAbi ? "abi,compilation,deployment,proxyResolution" : "compilation,deployment,proxyResolution";
+  const v2 = await fetchJsonSafe(`${SOURCIFY_API}/v2/contract/${BASE_CHAIN_ID}/${address}?fields=${fields}`, fetchFn);
   if (v2.ok && v2.json) {
-    const match = String(v2.json.match || v2.json.runtimeMatch || v2.json.creationMatch || "none").toLowerCase();
+    const j = v2.json;
+    const match = String(j.match || j.runtimeMatch || j.creationMatch || "none").toLowerCase();
+    const verified = match === "exact_match" || match === "full" || match === "perfect" || match === "match" || match === "partial";
+    const proxyRes = j.proxyResolution || null;
+    const impls = Array.isArray(proxyRes?.implementations) ? proxyRes.implementations : [];
     return {
       ok: true,
-      verified: match === "exact_match" || match === "full" || match === "perfect" || match === "match" || match === "partial",
+      verified,
       match: match === "exact_match" ? "full" : match,
       source: "sourcify_v2",
+      name: j.compilation?.name || null,
+      compilerVersion: j.compilation?.compilerVersion || null,
+      optimizationEnabled: j.compilation?.compilerSettings?.optimizer?.enabled ?? null,
+      deployer: j.deployment?.deployer ? String(j.deployment.deployer).toLowerCase() : null,
+      creationTxHash: j.deployment?.transactionHash || null,
+      proxyType: proxyRes?.isProxy ? proxyRes.proxyType || "sourcify_proxy" : null,
+      implementations: impls,
+      abi: Array.isArray(j.abi) && j.abi.length > 0 ? j.abi : null,
     };
   }
   if (v2.status === 404) {
-    return { ok: true, verified: false, match: "none", source: "sourcify_v2" };
+    return {
+      ok: true,
+      verified: false,
+      match: "none",
+      source: "sourcify_v2",
+      name: null,
+      compilerVersion: null,
+      optimizationEnabled: null,
+      deployer: null,
+      creationTxHash: null,
+      proxyType: null,
+      implementations: [],
+      abi: null,
+    };
   }
 
   // Fallback: Sourcify v1 check-all-by-addresses
@@ -426,24 +452,51 @@ async function fetchSourcifyStatus(address, fetchFn) {
     const c = (v1.json[0].chainIds || []).find((x) => String(x?.chainId) === BASE_CHAIN_ID);
     const st = String(c?.status || "false").toLowerCase();
     const verified = st === "perfect" || st === "full" || st === "partial";
-    return { ok: true, verified, match: verified ? st : "none", source: "sourcify_v1" };
+    return {
+      ok: true,
+      verified,
+      match: verified ? st : "none",
+      source: "sourcify_v1",
+      name: null,
+      compilerVersion: null,
+      optimizationEnabled: null,
+      deployer: null,
+      creationTxHash: null,
+      proxyType: null,
+      implementations: [],
+      abi: null,
+    };
   }
-  return { ok: false, verified: false, match: "unavailable", source: "unavailable" };
+  return {
+    ok: false,
+    verified: false,
+    match: "unavailable",
+    source: "unavailable",
+    name: null,
+    compilerVersion: null,
+    optimizationEnabled: null,
+    deployer: null,
+    creationTxHash: null,
+    proxyType: null,
+    implementations: [],
+    abi: null,
+  };
 }
 
-async function inspectSingleAddressProxyAndCode(address, fetchFn, rpcUrls) {
-  const [codeRes, implSlotRes, adminSlotRes, beaconSlotRes, zosSlotRes, bsData] = await Promise.all([
+async function inspectSingleAddressProxyAndCode(address, fetchFn, rpcUrls, includeAbi = false) {
+  const [codeRes, implSlotRes, adminSlotRes, beaconSlotRes, zosSlotRes, bsData, sourcify] = await Promise.all([
     baseRpcCall("eth_getCode", [address, "latest"], fetchFn, rpcUrls),
     baseRpcCall("eth_getStorageAt", [address, EIP1967_IMPL_SLOT, "latest"], fetchFn, rpcUrls),
     baseRpcCall("eth_getStorageAt", [address, EIP1967_ADMIN_SLOT, "latest"], fetchFn, rpcUrls),
     baseRpcCall("eth_getStorageAt", [address, EIP1967_BEACON_SLOT, "latest"], fetchFn, rpcUrls),
     baseRpcCall("eth_getStorageAt", [address, ZEPPELINOS_IMPL_SLOT, "latest"], fetchFn, rpcUrls),
     fetchBlockscoutContract(address, fetchFn),
+    fetchSourcifyStatus(address, fetchFn, includeAbi),
   ]);
 
   const bytecode = typeof codeRes.result === "string" ? codeRes.result : null;
   const bytecodeBytes = bytecode && bytecode.startsWith("0x") ? Math.max(0, (bytecode.length - 2) / 2) : 0;
-  const isContract = Boolean(bytecodeBytes > 0 || bsData.addressInfo?.is_contract || bsData.smartContract);
+  const isContract = Boolean(bytecodeBytes > 0 || bsData.addressInfo?.is_contract || bsData.smartContract || sourcify.verified);
 
   const eip1967Impl = extractAddressFromSlot(implSlotRes.result);
   const eip1967Admin = extractAddressFromSlot(adminSlotRes.result);
@@ -456,6 +509,10 @@ async function inspectSingleAddressProxyAndCode(address, fetchFn, rpcUrls) {
     (Array.isArray(bsData.addressInfo?.implementations) && bsData.addressInfo.implementations) ||
     [];
   const bsImplAddr = bsImpls.length > 0 && bsImpls[0]?.address ? String(bsImpls[0].address).toLowerCase() : null;
+  const sfImplAddr =
+    sourcify.implementations.length > 0 && sourcify.implementations[0]?.address
+      ? String(sourcify.implementations[0].address).toLowerCase()
+      : null;
 
   let nextImpl = null;
   let detectedVia = null;
@@ -471,6 +528,9 @@ async function inspectSingleAddressProxyAndCode(address, fetchFn, rpcUrls) {
   } else if (bsImplAddr && bsImplAddr !== address) {
     nextImpl = bsImplAddr;
     detectedVia = `blockscout_${bsData.smartContract?.proxy_type || "proxy"}`;
+  } else if (sfImplAddr && sfImplAddr !== address) {
+    nextImpl = sfImplAddr;
+    detectedVia = `sourcify_${sourcify.proxyType || "proxy"}`;
   }
 
   return {
@@ -483,10 +543,11 @@ async function inspectSingleAddressProxyAndCode(address, fetchFn, rpcUrls) {
     nextImpl,
     detectedVia,
     blockscout: bsData,
+    sourcify,
   };
 }
 
-async function resolveProxyChain(startAddress, fetchFn, rpcUrls) {
+async function resolveProxyChain(startAddress, fetchFn, rpcUrls, includeAbi = false) {
   const visited = new Set([startAddress]);
   const chain = [];
   let current = startAddress;
@@ -495,20 +556,23 @@ async function resolveProxyChain(startAddress, fetchFn, rpcUrls) {
   let cycleDetected = false;
 
   for (let hop = 0; hop <= MAX_PROXY_HOPS; hop++) {
-    const info = await inspectSingleAddressProxyAndCode(current, fetchFn, rpcUrls);
+    const info = await inspectSingleAddressProxyAndCode(current, fetchFn, rpcUrls, includeAbi);
     if (hop === 0) rootInspect = info;
     activeInspect = info;
 
     const sc = info.blockscout.smartContract;
     const addrInfo = info.blockscout.addressInfo;
+    const sf = info.sourcify;
     chain.push({
       hop,
       address: current,
-      name: sc?.name || addrInfo?.name || null,
+      name: sc?.name || addrInfo?.name || sf.name || null,
       is_contract: info.isContract,
       bytecode_bytes: info.bytecodeBytes,
       blockscout_verified: Boolean(sc?.is_verified || addrInfo?.is_verified),
-      proxy_type: sc?.proxy_type || (info.detectedVia ? info.detectedVia : null),
+      sourcify_verified: sf.verified,
+      sourcify_match: sf.match,
+      proxy_type: sc?.proxy_type || sf.proxyType || (info.detectedVia ? info.detectedVia : null),
       eip1967_admin: info.eip1967Admin,
       eip1967_beacon: info.eip1967Beacon,
       points_to: info.nextImpl,
@@ -543,7 +607,7 @@ async function runVerifiedStatus(rawAddress, fetchFn, rpcUrls) {
   const [codeRes, bsData, sourcify] = await Promise.all([
     baseRpcCall("eth_getCode", [address, "latest"], fetchFn, rpcUrls),
     fetchBlockscoutContract(address, fetchFn),
-    fetchSourcifyStatus(address, fetchFn),
+    fetchSourcifyStatus(address, fetchFn, false),
   ]);
 
   if (!codeRes.ok && !bsData.smartContract && !bsData.addressInfo && !sourcify.ok) {
@@ -552,7 +616,7 @@ async function runVerifiedStatus(rawAddress, fetchFn, rpcUrls) {
 
   const bytecode = typeof codeRes.result === "string" ? codeRes.result : null;
   const bytecodeBytes = bytecode && bytecode.startsWith("0x") ? Math.max(0, (bytecode.length - 2) / 2) : 0;
-  const isContract = Boolean(bytecodeBytes > 0 || bsData.addressInfo?.is_contract || bsData.smartContract);
+  const isContract = Boolean(bytecodeBytes > 0 || bsData.addressInfo?.is_contract || bsData.smartContract || sourcify.verified);
   const sc = bsData.smartContract;
   const addrInfo = bsData.addressInfo;
   const bsVerified = Boolean(sc?.is_verified || addrInfo?.is_verified);
@@ -562,14 +626,15 @@ async function runVerifiedStatus(rawAddress, fetchFn, rpcUrls) {
     address,
     is_contract: isContract,
     bytecode_bytes: bytecodeBytes,
-    contract_name: sc?.name || addrInfo?.name || null,
+    contract_name: sc?.name || addrInfo?.name || sourcify.name || null,
     blockscout_verified: bsVerified,
     blockscout_fully_verified: Boolean(sc?.is_fully_verified),
     sourcify_verified: sourcify.verified,
     sourcify_match: sourcify.match,
-    proxy_type: sc?.proxy_type || null,
-    compiler_version: sc?.compiler_version || null,
+    proxy_type: sc?.proxy_type || sourcify.proxyType || null,
+    compiler_version: sc?.compiler_version || sourcify.compilerVersion || null,
     license_type: sc?.license_type || null,
+    creator_address: addrInfo?.creator_address_hash || sourcify.deployer || null,
     source_status: {
       base_rpc: codeRes.ok ? "ok" : "unavailable",
       blockscout: sc || addrInfo ? "ok" : `http_${bsData.smartContractStatus || 0}`,
@@ -585,14 +650,13 @@ async function runProxyResolve(rawAddress, fetchFn, rpcUrls) {
   if (!ac.ok) throw new Error(`INVALID_ARG:${ac.reason}`);
   const address = ac.address;
 
-  const resolved = await resolveProxyChain(address, fetchFn, rpcUrls);
-  if (!resolved.rootInspect.rpcOk && !resolved.rootInspect.blockscout.smartContract && !resolved.rootInspect.blockscout.addressInfo) {
+  const resolved = await resolveProxyChain(address, fetchFn, rpcUrls, false);
+  if (!resolved.rootInspect.rpcOk && !resolved.rootInspect.blockscout.smartContract && !resolved.rootInspect.sourcify.ok) {
     throw new Error("UPSTREAM_PROXY_RESOLVE_UNAVAILABLE");
   }
 
-  const targetAddr = resolved.activeImplementation || address;
-  const sourcifyTarget = await fetchSourcifyStatus(targetAddr, fetchFn);
   const activeStep = resolved.chain[resolved.chain.length - 1];
+  const activeSf = resolved.activeInspect.sourcify;
 
   return {
     chain: BASE_NETWORK,
@@ -606,8 +670,8 @@ async function runProxyResolve(rawAddress, fetchFn, rpcUrls) {
     eip1967_beacon: resolved.rootInspect.eip1967Beacon,
     active_implementation: resolved.activeImplementation,
     implementation_name: activeStep?.name || null,
-    implementation_verified: Boolean(activeStep?.blockscout_verified || sourcifyTarget.verified),
-    implementation_sourcify_match: sourcifyTarget.match,
+    implementation_verified: Boolean(activeStep?.blockscout_verified || activeSf.verified),
+    implementation_sourcify_match: activeSf.match,
     resolution_chain: resolved.chain,
     timestamp_utc: new Date().toISOString(),
     disclaimer: DISCLAIMER,
@@ -619,17 +683,30 @@ async function runAbiSurface(rawAddress, fetchFn, rpcUrls) {
   if (!ac.ok) throw new Error(`INVALID_ARG:${ac.reason}`);
   const address = ac.address;
 
-  const resolved = await resolveProxyChain(address, fetchFn, rpcUrls);
-  if (!resolved.rootInspect.rpcOk && !resolved.rootInspect.blockscout.smartContract && !resolved.rootInspect.blockscout.addressInfo) {
+  const resolved = await resolveProxyChain(address, fetchFn, rpcUrls, true);
+  if (!resolved.rootInspect.rpcOk && !resolved.rootInspect.blockscout.smartContract && !resolved.rootInspect.sourcify.ok) {
     throw new Error("UPSTREAM_ABI_SURFACE_UNAVAILABLE");
   }
 
   const activeSc = resolved.activeInspect.blockscout.smartContract;
   const rootSc = resolved.rootInspect.blockscout.smartContract;
-  const activeAbi = Array.isArray(activeSc?.abi) && activeSc.abi.length > 0 ? activeSc.abi : null;
-  const rootAbi = Array.isArray(rootSc?.abi) && rootSc.abi.length > 0 ? rootSc.abi : null;
+  const activeSf = resolved.activeInspect.sourcify;
+  const rootSf = resolved.rootInspect.sourcify;
+
+  const activeAbi = (Array.isArray(activeSc?.abi) && activeSc.abi.length > 0 && activeSc.abi) || activeSf.abi || null;
+  const rootAbi = (Array.isArray(rootSc?.abi) && rootSc.abi.length > 0 && rootSc.abi) || rootSf.abi || null;
   const chosenAbi = activeAbi || rootAbi || [];
   const abiSourceAddress = activeAbi ? resolved.activeInspect.address : rootAbi ? address : null;
+  const abiSourceProvider =
+    Array.isArray(activeSc?.abi) && activeSc.abi.length > 0
+      ? "blockscout"
+      : activeSf.abi
+        ? "sourcify_v2"
+        : Array.isArray(rootSc?.abi) && rootSc.abi.length > 0
+          ? "blockscout"
+          : rootSf.abi
+            ? "sourcify_v2"
+            : null;
 
   const surface = analyzeAbiSurface(chosenAbi);
 
@@ -640,8 +717,9 @@ async function runAbiSurface(rawAddress, fetchFn, rpcUrls) {
     is_proxy: resolved.isProxy,
     active_implementation: resolved.activeImplementation,
     abi_source_address: abiSourceAddress,
-    contract_name: activeSc?.name || rootSc?.name || null,
-    compiler_version: activeSc?.compiler_version || rootSc?.compiler_version || null,
+    abi_source_provider: abiSourceProvider,
+    contract_name: activeSc?.name || activeSf.name || rootSc?.name || rootSf.name || null,
+    compiler_version: activeSc?.compiler_version || activeSf.compilerVersion || rootSc?.compiler_version || rootSf.compilerVersion || null,
     license_type: activeSc?.license_type || rootSc?.license_type || null,
     ...surface,
     timestamp_utc: new Date().toISOString(),
@@ -654,36 +732,32 @@ async function runSecurityDossier(rawAddress, fetchFn, rpcUrls) {
   if (!ac.ok) throw new Error(`INVALID_ARG:${ac.reason}`);
   const address = ac.address;
 
-  const [resolved, rootSourcify] = await Promise.all([
-    resolveProxyChain(address, fetchFn, rpcUrls),
-    fetchSourcifyStatus(address, fetchFn),
-  ]);
-
-  if (!resolved.rootInspect.rpcOk && !resolved.rootInspect.blockscout.smartContract && !resolved.rootInspect.blockscout.addressInfo) {
+  const resolved = await resolveProxyChain(address, fetchFn, rpcUrls, true);
+  if (!resolved.rootInspect.rpcOk && !resolved.rootInspect.blockscout.smartContract && !resolved.rootInspect.sourcify.ok) {
     throw new Error("UPSTREAM_SECURITY_DOSSIER_UNAVAILABLE");
   }
 
-  const implSourcify = resolved.activeImplementation
-    ? await fetchSourcifyStatus(resolved.activeImplementation, fetchFn)
-    : rootSourcify;
-
   const rootSc = resolved.rootInspect.blockscout.smartContract;
   const rootAddr = resolved.rootInspect.blockscout.addressInfo;
+  const rootSf = resolved.rootInspect.sourcify;
   const activeSc = resolved.activeInspect.blockscout.smartContract;
+  const activeSf = resolved.activeInspect.sourcify;
   const activeStep = resolved.chain[resolved.chain.length - 1];
 
   const chosenAbi =
     (Array.isArray(activeSc?.abi) && activeSc.abi.length > 0 && activeSc.abi) ||
+    activeSf.abi ||
     (Array.isArray(rootSc?.abi) && rootSc.abi.length > 0 && rootSc.abi) ||
+    rootSf.abi ||
     [];
   const abiSurface = analyzeAbiSurface(chosenAbi);
 
   const rootBsVerified = Boolean(rootSc?.is_verified || rootAddr?.is_verified);
-  const implVerified = Boolean(activeStep?.blockscout_verified || implSourcify.verified);
+  const implVerified = Boolean(activeStep?.blockscout_verified || activeSf.verified);
   const gradeOut = classifyTransparencyGrade({
     isContract: resolved.rootInspect.isContract,
     blockscoutVerified: rootBsVerified,
-    sourcifyMatch: rootSourcify.match,
+    sourcifyMatch: rootSf.match,
     isProxy: resolved.isProxy,
     implementationVerified: implVerified,
     isSelfDestructed: Boolean(rootSc?.is_self_destructed || activeSc?.is_self_destructed),
@@ -696,15 +770,16 @@ async function runSecurityDossier(rawAddress, fetchFn, rpcUrls) {
     risk_flags: Array.from(new Set([...gradeOut.risk_flags, ...abiSurface.permission_flags])),
     is_contract: resolved.rootInspect.isContract,
     bytecode_bytes: resolved.rootInspect.bytecodeBytes,
-    contract_name: rootSc?.name || rootAddr?.name || null,
-    active_contract_name: activeSc?.name || rootSc?.name || null,
+    contract_name: rootSc?.name || rootAddr?.name || rootSf.name || null,
+    active_contract_name: activeSc?.name || activeSf.name || rootSc?.name || rootSf.name || null,
     blockscout_verified: rootBsVerified,
-    sourcify_verified: rootSourcify.verified,
-    sourcify_match: rootSourcify.match,
-    creator_address: rootAddr?.creator_address_hash || null,
-    creation_tx_hash: rootAddr?.creation_transaction_hash || null,
-    compiler_version: activeSc?.compiler_version || rootSc?.compiler_version || null,
-    optimization_enabled: activeSc?.optimization_enabled ?? rootSc?.optimization_enabled ?? null,
+    sourcify_verified: rootSf.verified,
+    sourcify_match: rootSf.match,
+    creator_address: rootAddr?.creator_address_hash || rootSf.deployer || null,
+    creation_tx_hash: rootAddr?.creation_transaction_hash || rootSf.creationTxHash || null,
+    compiler_version: activeSc?.compiler_version || activeSf.compilerVersion || rootSc?.compiler_version || rootSf.compilerVersion || null,
+    optimization_enabled:
+      activeSc?.optimization_enabled ?? activeSf.optimizationEnabled ?? rootSc?.optimization_enabled ?? rootSf.optimizationEnabled ?? null,
     license_type: activeSc?.license_type || rootSc?.license_type || null,
     token_metadata: rootAddr?.token
       ? {
@@ -722,7 +797,7 @@ async function runSecurityDossier(rawAddress, fetchFn, rpcUrls) {
       eip1967_beacon: resolved.rootInspect.eip1967Beacon,
       active_implementation: resolved.activeImplementation,
       implementation_verified: implVerified,
-      implementation_sourcify_match: implSourcify.match,
+      implementation_sourcify_match: activeSf.match,
       chain: resolved.chain,
     },
     abi_summary: {
@@ -737,7 +812,7 @@ async function runSecurityDossier(rawAddress, fetchFn, rpcUrls) {
     source_status: {
       base_rpc: resolved.rootInspect.rpcOk ? "ok" : "unavailable",
       blockscout: rootSc || rootAddr ? "ok" : "unavailable",
-      sourcify: rootSourcify.source,
+      sourcify: rootSf.source,
     },
     timestamp_utc: new Date().toISOString(),
     disclaimer: DISCLAIMER,
