@@ -1,0 +1,8 @@
+name = "x402-contract-audit"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+X402_FACILITATOR_URL = "https://facilitator.payai.network"
+X402_FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz"
+BASE_RPC_URLS = "https://base-rpc.publicnode.com,https://base.drpc.org,https://1rpc.io/base,https://base.meowrpc.com,https://mainnet.base.org"
